@@ -9,6 +9,20 @@ between a business's own bookings and a payment provider's records.
 client data, and does not integrate with any real payment provider or
 external account. It is not production software.
 
+## What this demonstrates
+
+- API contracts with a shared error shape and correct HTTP status codes,
+  validated end-to-end
+- A database-enforced run lock (partial unique index) replacing a
+  race-prone application-level check
+- Optimistic concurrency and an append-only audit trail for every manual
+  status change
+- Request-safety guards (Origin, Content-Type, a streamed body-size cap
+  that never trusts Content-Length) proven by adversarial tests
+- Playwright end-to-end tests against a real Postgres instance, run in CI
+- Non-root containers, security headers, and a Content-Security-Policy
+  verified against real page loads
+
 ## Demo walkthrough
 
 Real screenshots from the running local app, using only the synthetic
@@ -17,12 +31,27 @@ its full-size evidence and controls.
 
 ### Findings and evidence
 
-The findings view shows the six mismatch classes across seven findings,
-with severity, order/payment references, amounts, per-run evidence, and
-Acknowledge / Resolve controls. Status changes annotate findings only;
-they do not change bookings or payments.
+The compact findings table shows all seven findings across six mismatch
+classes, with severity, order, amount, and a summary strip of real counts
+(Open / Acknowledged / Resolved / Critical) from the database - not
+client-side arithmetic. Filters are validated server-side against the
+allowed enums and kept in the URL.
 
-![RECON findings with synthetic mismatch evidence and lifecycle controls](https://github.com/user-attachments/assets/8d22f80b-ada0-4895-8b83-023a606629c8)
+![RECON findings table with a summary strip of real counts and a compact, accessible row per finding](docs/screenshots/findings-table.jpg)
+
+### Finding detail, lifecycle, and history
+
+Each row expands into evidence, an investigation note, and status
+controls - Acknowledge / Resolve / Reopen. Status changes are deliberate
+human actions; nothing is ever auto-resolved, and no status change
+touches a booking or a payment. Here the webhook-disagreement finding is
+acknowledged with a note, and the append-only history timeline records
+exactly what changed and when - a durable audit trail independent of the
+finding's current (mutable) state. If a later successful run detects a
+resolved finding's discrepancy again, it is set back to OPEN
+automatically and that reopen is recorded too.
+
+![RECON finding detail row expanded, showing evidence, a note, ACKNOWLEDGED status, and its history timeline](docs/screenshots/finding-detail-history.jpg)
 
 ### Browser-triggered reconciliation and run history
 
@@ -33,28 +62,17 @@ findings are suppressed instead of treating missing records as proof.
 The browser-triggered run uses the normal grace period; the seeded demo
 uses zero grace to exercise every scenario immediately.
 
-![RECON run history with SUCCESS and INCONCLUSIVE outcomes and the reconciliation button](https://github.com/user-attachments/assets/78011fd5-01b1-4fac-877c-e2c0062baeaf)
-
-### Finding lifecycle: acknowledge, resolve, and notes
-
-Status changes are deliberate human actions with an investigation note -
-nothing is ever auto-resolved, and no status change touches a booking or a
-payment. Here the duplicate-payment finding is acknowledged with what the
-provider export showed, the confirmed-without-payment finding is resolved
-after manual correction, and the rest stay open. If a later successful run
-detects a resolved finding's discrepancy again, it is set back to OPEN
-automatically.
-
-![RECON findings showing ACKNOWLEDGED and RESOLVED lifecycle states with investigation notes](https://github.com/user-attachments/assets/6e9fa8f7-85d9-4426-bd22-26a72b9850a1)
+![RECON run history with SUCCESS and INCONCLUSIVE outcomes and the reconciliation button](docs/screenshots/run-history.jpg)
 
 ### Isolating one mismatch class
 
 Class, severity and status filters keep the evidence readable. Here the
 class filter isolates `WEBHOOK_PROVIDER_DISAGREEMENT`: the webhook claimed
 `successful`, but the provider's own current record says `failed`. The
-finding reports that disagreement rather than trusting the webhook.
+finding reports that disagreement rather than trusting the webhook, and
+the summary strip's counts update to match the filtered set.
 
-![RECON findings filtered to WEBHOOK_PROVIDER_DISAGREEMENT, evidence showing claimed successful versus provider-recorded failed](https://github.com/user-attachments/assets/21c8a01a-3936-4601-8149-187d7cd4ac51)
+![RECON findings filtered to WEBHOOK_PROVIDER_DISAGREEMENT, with the summary strip reflecting the filtered set](docs/screenshots/findings-filtered.jpg)
 
 ### Offline parity with the Python CLI
 
@@ -219,12 +237,15 @@ correction anywhere in RECON.
   (OPEN -> ACKNOWLEDGED or RESOLVED; ACKNOWLEDGED -> RESOLVED or OPEN;
   RESOLVED -> OPEN) or leave status unchanged (a note-only edit) -
   anything else is rejected with `409 invalid_transition`
-  (`src/core/findings/validTransition.ts`). Every failure from this
-  endpoint and from `POST /api/runs` shares one shape,
-  `{ error, message, requestId }` (`src/lib/apiError.ts`): `400`
-  invalid_json/invalid_body, `404` not_found, `409` run_in_progress or
-  invalid_transition, `413` payload_too_large, `415`
-  unsupported_media_type, `403` forbidden_origin.
+  (`src/core/findings/validTransition.ts`), re-checked against the row's
+  state on every retry attempt inside `updateFindingStatus`, not just once
+  up front. Every failure from this endpoint and from `POST /api/runs`
+  shares one shape, `{ error, message, requestId }`
+  (`src/lib/apiError.ts`): `400` invalid_json/invalid_body, `404`
+  not_found, `409` run_in_progress, invalid_transition, or conflict (a
+  write that lost the optimistic-concurrency race below and should be
+  retried against fresh state - see "Finding history"), `413`
+  payload_too_large, `415` unsupported_media_type, `403` forbidden_origin.
 - **Note contract**: omitting `note` from the body preserves the finding's
   existing note untouched; `"note": null` or `"note": ""` (empty after
   trimming) explicitly clears it; `"note": "<text>"` replaces it. The
@@ -422,6 +443,7 @@ npm run demo                        # terminal 3 - seeds both stores and reconci
 
 ```bash
 npm test          # unit + integration (integration needs DATABASE_URL set to a real Postgres)
+npm run test:e2e  # Playwright, against a running stack (see "Running the demo")
 npm run typecheck
 npm run lint
 npm run secret-scan
@@ -445,8 +467,9 @@ failure and the stack always torn down afterward.
 - **Findings digest email** - a periodic summary of open findings.
 - **Scheduled runs** - running the reconciler on a timer instead of on
   demand.
-- **Snooze state and status history** - beyond the OPEN/ACKNOWLEDGED/RESOLVED
-  lifecycle that exists now.
+- **Snooze state** - beyond the OPEN/ACKNOWLEDGED/RESOLVED lifecycle and
+  its append-only history, both of which exist now (see "Finding
+  history").
 - **A second provider adapter** - proving `ProviderAdapter` generalizes
   beyond the mock.
 - **Multi-tenancy** - scoping orders, runs, and findings per business.
